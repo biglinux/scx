@@ -623,12 +623,20 @@ impl<'a> Scheduler<'a> {
         cpus.sort_by_key(|cpu| std::cmp::Reverse(cpu.cpu_capacity));
         // Normalize CPU capacities to 1..1024 so the highest capacity is always 1024.
         let max_cap = cpus.first().map(|c| c.cpu_capacity).unwrap_or(1).max(1);
+        // A ranking between cores of one type (amd_pstate_prefcore_ranking,
+        // favored cores) orders them; it is not a capacity.
+        let one_core_type = !topo.has_little_cores();
         for (i, cpu) in cpus.iter().enumerate() {
-            let normalized = (cpu.cpu_capacity * 1024 / max_cap).clamp(1, 1024);
+            let normalized = if one_core_type {
+                1024
+            } else {
+                (cpu.cpu_capacity * 1024 / max_cap).clamp(1, 1024)
+            };
             rodata.cpu_capacity[cpu.id] = normalized as c_ulong;
             rodata.preferred_cpus[i] = cpu.id as u64;
         }
-        rodata.all_cpus_same_capacity = cpus.iter().all(|cpu| cpu.cpu_capacity == max_cap);
+        rodata.all_cpus_same_capacity =
+            one_core_type || cpus.iter().all(|cpu| cpu.cpu_capacity == max_cap);
         if opts.preferred_idle_scan {
             info!(
                 "Preferred CPUs: {:?}",
