@@ -1530,7 +1530,13 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 	scx_bpf_dsq_insert_vtime(p, shared_dsq(prev_cpu),
 				 task_slice(p), task_dl(p, tctx), enq_flags);
 
-	if (task_needs_shared_dsq_kick(p, enq_flags))
+	/*
+	 * A task sent back after being the last one on its CPU leaves that
+	 * CPU idle unless it gets a full dispatch cycle.
+	 */
+	if (enq_flags & SCX_ENQ_LAST)
+		scx_bpf_kick_cpu(prev_cpu, 0);
+	else if (task_needs_shared_dsq_kick(p, enq_flags))
 		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
 
 	/*
