@@ -1620,6 +1620,13 @@ void BPF_STRUCT_OPS(cosmos_runnable, struct task_struct *p, u64 enq_flags)
 	u64 now = bpf_ktime_get_ns(), delta_t;
 	struct task_ctx *tctx;
 
+	/*
+	 * Property changes (affinity, nice, cgroup) also call runnable: only
+	 * a wakeup ends a burst and counts as a wakeup.
+	 */
+	if (!(enq_flags & SCX_ENQ_WAKEUP))
+		return;
+
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
