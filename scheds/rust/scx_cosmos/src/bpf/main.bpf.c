@@ -810,10 +810,19 @@ static inline const struct cpumask *get_idle_smtmask(s32 cpu)
  */
 static bool is_smt_contended(s32 cpu)
 {
-	const struct cpumask *idle_mask;
+	const struct cpumask *idle_mask, *idle_smt;
 	bool is_contended;
+	s32 sibling;
 
 	if (!smt_enabled)
+		return false;
+
+	/*
+	 * A CPU without a sibling (E-core, sibling offline) is never
+	 * contended.
+	 */
+	sibling = smt_sibling(cpu);
+	if (sibling == cpu || sibling >= nr_cpu_ids)
 		return false;
 
 	/*
@@ -821,9 +830,11 @@ static bool is_smt_contended(s32 cpu)
 	 * SMT cores available, consider the current CPU as contended.
 	 */
 	idle_mask = get_idle_cpumask(cpu);
-	is_contended = !bpf_cpumask_test_cpu(smt_sibling(cpu), idle_mask) &&
-		       !bpf_cpumask_empty(idle_mask);
-	scx_bpf_put_cpumask(idle_mask);
+	idle_smt = get_idle_smtmask(cpu);
+	is_contended = !bpf_cpumask_test_cpu(sibling, idle_mask) &&
+		       !bpf_cpumask_empty(idle_smt);
+	scx_bpf_put_idle_cpumask(idle_smt);
+	scx_bpf_put_idle_cpumask(idle_mask);
 
 	return is_contended;
 }
