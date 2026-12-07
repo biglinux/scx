@@ -1763,7 +1763,20 @@ void BPF_STRUCT_OPS(cosmos_stopping, struct task_struct *p, bool runnable)
 
 void BPF_STRUCT_OPS(cosmos_enable, struct task_struct *p)
 {
+	struct task_ctx *tctx;
+
 	scx_bpf_task_set_dsq_vtime(p, vtime_now);
+
+	/*
+	 * A task back from another scheduling class keeps its storage and
+	 * may return runnable without the wakeup that resets its run time
+	 * accounting.
+	 */
+	tctx = try_lookup_task_ctx(p);
+	if (tctx) {
+		tctx->exec_runtime = 0;
+		tctx->burst_ns = 0;
+	}
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init_task, struct task_struct *p,
