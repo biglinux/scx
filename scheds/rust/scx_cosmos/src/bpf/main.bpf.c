@@ -45,6 +45,12 @@ char _license[] SEC("license") = "GPL";
 #define CPUFREQ_HIGH_THRESH	(SCX_CPUPERF_ONE - SCX_CPUPERF_ONE / 4)
 
 /*
+ * A task that has run this long without sleeping gets the highest level on
+ * the CPU it runs on, whatever that CPU's average says.
+ */
+#define CPUFREQ_CARRY_NS	(8ULL * NSEC_PER_MSEC)
+
+/*
  * Subset of CPUs to prioritize.
  */
 private(COSMOS) struct bpf_cpumask __kptr *primary_cpumask;
@@ -213,6 +219,11 @@ struct task_ctx {
 	struct bpf_cpumask __kptr *cpumask;
 	u64 last_run_at;
 	u64 exec_runtime;
+	/*
+	 * Time run since the last wakeup, neither capacity-scaled nor capped
+	 * like @exec_runtime: the cpufreq carry measures wall time.
+	 */
+	u64 burst_ns;
 	u64 wakeup_freq;
 	u64 last_woke_at;
 	u64 last_utime;
@@ -451,9 +462,10 @@ static void update_cpu_load(struct task_struct *p, u64 slice)
 }
 
 /*
- * Apply target cpufreq performance level to @cpu.
+ * Apply target cpufreq performance level to @cpu, running a task that has
+ * run @run_ns without sleeping.
  */
-static void update_cpufreq(s32 cpu)
+static void update_cpufreq(s32 cpu, u64 run_ns)
 {
 	struct cpu_ctx *cctx;
 	u64 perf_lvl;
@@ -468,7 +480,7 @@ static void update_cpufreq(s32 cpu)
 	/*
 	 * Apply target performance level to the cpufreq governor.
 	 */
-	if (cctx->perf_lvl >= CPUFREQ_HIGH_THRESH)
+	if (run_ns >= CPUFREQ_CARRY_NS || cctx->perf_lvl >= CPUFREQ_HIGH_THRESH)
 		perf_lvl = SCX_CPUPERF_ONE;
 	else if (cctx->perf_lvl <= CPUFREQ_LOW_THRESH)
 		perf_lvl = SCX_CPUPERF_ONE / 2;
@@ -803,10 +815,19 @@ static inline const struct cpumask *get_idle_smtmask(s32 cpu)
  */
 static bool is_smt_contended(s32 cpu)
 {
-	const struct cpumask *idle_mask;
+	const struct cpumask *idle_mask, *idle_smt;
 	bool is_contended;
+	s32 sibling;
 
 	if (!smt_enabled)
+		return false;
+
+	/*
+	 * A CPU without a sibling (E-core, sibling offline) is never
+	 * contended.
+	 */
+	sibling = smt_sibling(cpu);
+	if (sibling == cpu || sibling >= nr_cpu_ids)
 		return false;
 
 	/*
@@ -814,9 +835,11 @@ static bool is_smt_contended(s32 cpu)
 	 * SMT cores available, consider the current CPU as contended.
 	 */
 	idle_mask = get_idle_cpumask(cpu);
-	is_contended = !bpf_cpumask_test_cpu(smt_sibling(cpu), idle_mask) &&
-		       !bpf_cpumask_empty(idle_mask);
-	scx_bpf_put_cpumask(idle_mask);
+	idle_smt = get_idle_smtmask(cpu);
+	is_contended = !bpf_cpumask_test_cpu(sibling, idle_mask) &&
+		       !bpf_cpumask_empty(idle_smt);
+	scx_bpf_put_idle_cpumask(idle_smt);
+	scx_bpf_put_idle_cpumask(idle_mask);
 
 	return is_contended;
 }
@@ -1373,20 +1396,39 @@ s32 BPF_STRUCT_OPS(cosmos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 
 void BPF_STRUCT_OPS(cosmos_tick, struct task_struct *p)
 {
+	s32 cpu = scx_bpf_task_cpu(p);
 	struct task_ctx *tctx;
+	u64 now;
 
 	/*
 	 * Refresh the CPU user utilization state (resolved to a no-op at
 	 * load time when utilization tracking is disabled).
 	 */
 	if (busy_threshold)
-		update_cpu_busy(p, scx_bpf_task_cpu(p));
+		update_cpu_busy(p, cpu);
 
-	if (!time_preemption)
+	if (!cpufreq_enabled && !time_preemption)
 		return;
 
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
+		return;
+	now = bpf_ktime_get_ns();
+
+	/*
+	 * A slice refill keeps the task running without a new running
+	 * callback: raise the level once it has run long enough, and repeat
+	 * it every tick past that point, since schedutil drops a request
+	 * that arrives inside its rate limit.
+	 */
+	if (cpufreq_enabled) {
+		u64 run_ns = tctx->burst_ns + time_delta(now, tctx->last_run_at);
+
+		if (run_ns >= CPUFREQ_CARRY_NS)
+			update_cpufreq(cpu, run_ns);
+	}
+
+	if (!time_preemption)
 		return;
 
 	/*
@@ -1398,8 +1440,7 @@ void BPF_STRUCT_OPS(cosmos_tick, struct task_struct *p)
 	 * - the system is busy and there are tasks waiting in the
 	 *   local or shared DSQ.
 	 */
-	if (time_delta(bpf_ktime_get_ns(), tctx->last_run_at) > task_slice(p)) {
-		s32 cpu = scx_bpf_task_cpu(p);
+	if (time_delta(now, tctx->last_run_at) > task_slice(p)) {
 		bool cpu_busy = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
 				scx_bpf_dsq_nr_queued(shared_dsq(cpu));
 
@@ -1494,7 +1535,13 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 	scx_bpf_dsq_insert_vtime(p, shared_dsq(prev_cpu),
 				 task_slice(p), task_dl(p, tctx), enq_flags);
 
-	if (task_needs_shared_dsq_kick(p, enq_flags))
+	/*
+	 * A task sent back after being the last one on its CPU leaves that
+	 * CPU idle unless it gets a full dispatch cycle.
+	 */
+	if (enq_flags & SCX_ENQ_LAST)
+		scx_bpf_kick_cpu(prev_cpu, 0);
+	else if (task_needs_shared_dsq_kick(p, enq_flags))
 		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
 
 	/*
@@ -1578,6 +1625,13 @@ void BPF_STRUCT_OPS(cosmos_runnable, struct task_struct *p, u64 enq_flags)
 	u64 now = bpf_ktime_get_ns(), delta_t;
 	struct task_ctx *tctx;
 
+	/*
+	 * Property changes (affinity, nice, cgroup) also call runnable: only
+	 * a wakeup ends a burst and counts as a wakeup.
+	 */
+	if (!(enq_flags & SCX_ENQ_WAKEUP))
+		return;
+
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
@@ -1587,6 +1641,7 @@ void BPF_STRUCT_OPS(cosmos_runnable, struct task_struct *p, u64 enq_flags)
 	 * sleep).
 	 */
 	tctx->exec_runtime = 0;
+	tctx->burst_ns = 0;
 
 	/*
 	 * Update the task's wakeup frequency based on the time since
@@ -1629,7 +1684,7 @@ void BPF_STRUCT_OPS(cosmos_running, struct task_struct *p)
 	/*
 	 * Refresh cpufreq performance level.
 	 */
-	update_cpufreq(scx_bpf_task_cpu(p));
+	update_cpufreq(scx_bpf_task_cpu(p), tctx->burst_ns);
 
 	/*
 	 * Capture performance counter baseline when task starts running.
@@ -1682,6 +1737,7 @@ void BPF_STRUCT_OPS(cosmos_stopping, struct task_struct *p, bool runnable)
 	 * Evaluate the used time slice.
 	 */
 	slice = bpf_ktime_get_ns() - tctx->last_run_at;
+	tctx->burst_ns += slice;
 
 	/*
 	 * Scale used time slice by CPU capacity: time spent on slower CPU
@@ -1707,7 +1763,20 @@ void BPF_STRUCT_OPS(cosmos_stopping, struct task_struct *p, bool runnable)
 
 void BPF_STRUCT_OPS(cosmos_enable, struct task_struct *p)
 {
+	struct task_ctx *tctx;
+
 	scx_bpf_task_set_dsq_vtime(p, vtime_now);
+
+	/*
+	 * A task back from another scheduling class keeps its storage and
+	 * may return runnable without the wakeup that resets its run time
+	 * accounting.
+	 */
+	tctx = try_lookup_task_ctx(p);
+	if (tctx) {
+		tctx->exec_runtime = 0;
+		tctx->burst_ns = 0;
+	}
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init_task, struct task_struct *p,
