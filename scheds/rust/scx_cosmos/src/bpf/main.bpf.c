@@ -219,6 +219,11 @@ struct task_ctx {
 	struct bpf_cpumask __kptr *cpumask;
 	u64 last_run_at;
 	u64 exec_runtime;
+	/*
+	 * Time run since the last wakeup, neither capacity-scaled nor capped
+	 * like @exec_runtime: the cpufreq carry measures wall time.
+	 */
+	u64 burst_ns;
 	u64 wakeup_freq;
 	u64 last_woke_at;
 	u64 last_utime;
@@ -1417,7 +1422,7 @@ void BPF_STRUCT_OPS(cosmos_tick, struct task_struct *p)
 	 * that arrives inside its rate limit.
 	 */
 	if (cpufreq_enabled) {
-		u64 run_ns = tctx->exec_runtime + time_delta(now, tctx->last_run_at);
+		u64 run_ns = tctx->burst_ns + time_delta(now, tctx->last_run_at);
 
 		if (run_ns >= CPUFREQ_CARRY_NS)
 			update_cpufreq(cpu, run_ns);
@@ -1636,6 +1641,7 @@ void BPF_STRUCT_OPS(cosmos_runnable, struct task_struct *p, u64 enq_flags)
 	 * sleep).
 	 */
 	tctx->exec_runtime = 0;
+	tctx->burst_ns = 0;
 
 	/*
 	 * Update the task's wakeup frequency based on the time since
@@ -1678,7 +1684,7 @@ void BPF_STRUCT_OPS(cosmos_running, struct task_struct *p)
 	/*
 	 * Refresh cpufreq performance level.
 	 */
-	update_cpufreq(scx_bpf_task_cpu(p), tctx->exec_runtime);
+	update_cpufreq(scx_bpf_task_cpu(p), tctx->burst_ns);
 
 	/*
 	 * Capture performance counter baseline when task starts running.
@@ -1731,6 +1737,7 @@ void BPF_STRUCT_OPS(cosmos_stopping, struct task_struct *p, bool runnable)
 	 * Evaluate the used time slice.
 	 */
 	slice = bpf_ktime_get_ns() - tctx->last_run_at;
+	tctx->burst_ns += slice;
 
 	/*
 	 * Scale used time slice by CPU capacity: time spent on slower CPU
